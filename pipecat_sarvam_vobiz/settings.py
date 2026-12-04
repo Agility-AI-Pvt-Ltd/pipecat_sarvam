@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 def _bool_env(name: str, default: bool) -> bool:
@@ -83,6 +83,28 @@ class Settings:
     #: `gpt-4o-mini` does not exist on OpenRouter (there it is `openai/gpt-4o-mini`),
     #: so summaries failed quietly whenever the gateway changed.
     call_summary_model: str
+    # --- Claude ----------------------------------------------------------------
+    # Paste ANTHROPIC_API_KEY (and optionally ANTHROPIC_MODEL) and both the call
+    # and its summary run on Claude: LLM_PROVIDER "auto" picks Claude whenever
+    # its key is set. "openai" forces the OPENAI_* endpoint above.
+    llm_provider: str = "openai"
+    anthropic_api_key: str | None = field(default=None, repr=False)
+    anthropic_model: str = "claude-opus-5-5"
+    #: Room for the reply plus any thinking. The reply itself stays short
+    #: because the prompt asks for it; a cap this low would cut thinking off.
+    anthropic_max_tokens: int = 1024
+
+    # --- WhatsApp calls (customer taps the call button in WhatsApp) ----------
+    # The CRM receives Meta's call webhook and asks this service for a WebRTC
+    # answer over /whatsapp/calls/*; the audio then flows straight between Meta
+    # and this process. Off: those routes refuse.
+    whatsapp_calls_enabled: bool = True
+    #: ICE servers for the WebRTC leg, comma-separated ("stun:…,turn:…"). On a
+    #: server behind Docker's NAT a TURN server is what makes media reliable;
+    #: STUN alone needs the container's UDP ports reachable (host networking).
+    whatsapp_ice_servers: tuple[str, ...] = ("stun:stun.l.google.com:19302",)
+    whatsapp_turn_username: str | None = field(default=None, repr=False)
+    whatsapp_turn_credential: str | None = field(default=None, repr=False)
 
     @property
     def stream_sample_rate(self) -> int:
@@ -98,6 +120,11 @@ class Settings:
 
 def load_settings() -> Settings:
     openai_model = os.getenv("OPENAI_MODEL", "openrouter/free")
+    anthropic_key = os.getenv("ANTHROPIC_API_KEY") or None
+    anthropic_model = os.getenv("ANTHROPIC_MODEL") or "claude-opus-5-5"
+    provider = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    if provider == "auto":
+        provider = "anthropic" if anthropic_key else "openai"
     return Settings(
         sarvam_api_key=os.getenv("SARVAM_API_KEY"),
         openai_api_key=os.getenv("OPENAI_API_KEY"),
@@ -149,5 +176,18 @@ def load_settings() -> Settings:
         call_connect_idle_secs=int(os.getenv("CALL_CONNECT_IDLE_SECS", "30")),
         call_media_idle_secs=int(os.getenv("CALL_MEDIA_IDLE_SECS", "45")),
         call_summary_enabled=_bool_env("CALL_SUMMARY_ENABLED", True),
-        call_summary_model=os.getenv("CALL_SUMMARY_MODEL") or openai_model,
+        call_summary_model=os.getenv("CALL_SUMMARY_MODEL")
+        or (anthropic_model if provider == "anthropic" else openai_model),
+        llm_provider=provider,
+        anthropic_api_key=anthropic_key,
+        anthropic_model=anthropic_model,
+        anthropic_max_tokens=int(os.getenv("ANTHROPIC_MAX_TOKENS", "1024")),
+        whatsapp_calls_enabled=_bool_env("WHATSAPP_CALLS_ENABLED", True),
+        whatsapp_ice_servers=tuple(
+            item.strip()
+            for item in os.getenv("WHATSAPP_ICE_SERVERS", "stun:stun.l.google.com:19302").split(",")
+            if item.strip()
+        ),
+        whatsapp_turn_username=os.getenv("WHATSAPP_TURN_USERNAME") or None,
+        whatsapp_turn_credential=os.getenv("WHATSAPP_TURN_CREDENTIAL") or None,
     )

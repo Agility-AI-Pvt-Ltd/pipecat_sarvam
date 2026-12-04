@@ -18,22 +18,19 @@ and Sarvam TTS all take 16 kHz natively, so no audio is resampled in the pipelin
 from __future__ import annotations
 
 import asyncio
-import time
 from urllib.parse import urlparse
 
 from fastapi import WebSocket
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import TTSSpeakFrame
-from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.runner import PipelineRunner
-from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregatorParams,
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
+from pipecat.services.anthropic.llm import AnthropicLLMService
+from pipecat.services.llm_service import LLMService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openrouter.llm import OpenRouterLLMService
 from pipecat.services.sarvam.stt import SarvamSTTService
@@ -61,26 +58,10 @@ except ImportError:  # pragma: no cover - compatibility with older Pipecat relea
 
 from pipecat_sarvam_vobiz import outcome as outcome_module
 from pipecat_sarvam_vobiz.bcrm_client import BcrmClient
-from pipecat_sarvam_vobiz.call_closer import CallCloser
 from pipecat_sarvam_vobiz.call_session import CallSession
-from pipecat_sarvam_vobiz.language import CallerLanguageFollower
 from pipecat_sarvam_vobiz.sarvam_tts import SarvamV3TTSService
 from pipecat_sarvam_vobiz.settings import Settings
-from pipecat_sarvam_vobiz.transcript_logger import TerminalOpenAILogger, TerminalTranscriptLogger
 from pipecat_sarvam_vobiz.vobiz_serializer import VobizFrameSerializer
-
-
-def _compose_system_prompt(agent_prompt: str, *, customer_name: str | None) -> str:
-    """The dealer's script, plus who is on the other end.
-
-    The name is appended rather than substituted into the script, so a dealer who
-    never mentions a placeholder still gets a call that greets the customer
-    properly — and one whose CRM has no name for a number does not end up with the
-    AI saying "Hello, {name}" out loud.
-    """
-    if not customer_name:
-        return agent_prompt
-    return f"{agent_prompt}\n\nThe person you are calling is named {customer_name}."
 
 
 def stt_language(settings: Settings) -> Language | None:
@@ -123,8 +104,14 @@ def _is_openrouter(base_url: str) -> bool:
     return (urlparse(base_url).hostname or "").endswith("openrouter.ai")
 
 
-def build_llm(settings: Settings, *, system_prompt: str | None = None) -> OpenAILLMService:
-    """The model that decides what to say. Any OpenAI-compatible endpoint.
+def build_llm(settings: Settings, *, system_prompt: str | None = None) -> LLMService:
+    """The model that decides what to say: Claude, or any OpenAI-compatible endpoint.
+
+    Claude when `ANTHROPIC_API_KEY` is set (see `settings.llm_provider`), through
+    Pipecat's own Anthropic service. It sends the lowest thinking setting each
+    Claude model allows unless told otherwise, which is what a phone call wants:
+    the caller hears the answer sooner. No temperature: current Claude models no
+    longer take one.
 
     OpenRouter gets its own Pipecat service, which knows OpenRouter's quirks (it
     rewrites a second system message for Gemini models, which `openrouter/free`
@@ -137,6 +124,17 @@ def build_llm(settings: Settings, *, system_prompt: str | None = None) -> OpenAI
     a latency one — every extra sentence is the customer listening to TTS instead
     of answering.
     """
+    if settings.llm_provider == "anthropic":
+        if not settings.anthropic_api_key:
+            raise RuntimeError("LLM_PROVIDER is anthropic but ANTHROPIC_API_KEY is not set")
+        return AnthropicLLMService(
+            api_key=settings.anthropic_api_key,
+            settings=AnthropicLLMService.Settings(
+                model=settings.anthropic_model,
+                system_instruction=system_prompt or settings.system_prompt,
+                max_tokens=settings.anthropic_max_tokens,
+            ),
+        )
     if not settings.openai_api_key:
         raise RuntimeError(
             "OPENAI_API_KEY is required — with OPENAI_BASE_URL pointing at OpenRouter, "
@@ -252,111 +250,28 @@ async def run_vobiz_agent(
     settings: Settings,
     session: CallSession | None = None,
 ) -> None:
-    """Run one call to completion, then report it.
+    """Run one Vobiz phone call to completion, then report it.
 
     `session` carries the CRM's call id — taken from the answer URL and passed
     through the WebSocket URL — plus the transcript this call accumulates. It is
     created per connection, so nothing here is shared between concurrent calls.
+
+    The conversation itself (script, greeting, pipeline, outcome) is
+    `CallConversation`, shared with WhatsApp calls; this only adds what is
+    Vobiz's: the WebSocket transport and its `start` event.
     """
+    from pipecat_sarvam_vobiz.conversation import CallConversation
+
     session = session or CallSession()
-    bcrm = BcrmClient(base_url=settings.bcrm_base_url, token=settings.internal_api_token)
-
-    # Fetched before the LLM is built, because the system prompt is part of the
-    # LLM's settings — it is who the bot is for the whole call.
-    system_prompt = settings.system_prompt
-    greeting: str | None = None
-    if session.call_id and bcrm.configured:
-        call_context = await asyncio.to_thread(bcrm.fetch_context, session.call_id)
-        if call_context:
-            session.customer_name = call_context.get("customer_name") or None
-            # Spoken first, the moment the line opens. Every organisation calls
-            # from one shared number, so the business name is the first thing the
-            # customer must hear — not silence while the AI waits for "hello".
-            greeting = (call_context.get("greeting") or "").strip() or None
-            system_prompt = _compose_system_prompt(
-                call_context.get("agent_prompt") or settings.system_prompt,
-                customer_name=session.customer_name,
-            )
-            print(
-                f"[bcrm] call {session.call_id} using "
-                f"{'campaign' if call_context.get('agent_prompt') else 'default'} script",
-                flush=True,
-            )
-
-    #: Filled once the task exists; the stream-start callback needs it to speak.
-    running: dict[str, PipelineTask] = {}
-    #: Holds the greeting task so it is not garbage-collected mid-flight.
-    background: set[asyncio.Task] = set()
-    tts_ready = asyncio.Event()
-
-    async def speak_greeting() -> None:
-        # A beat after pickup, so the first syllable is not lost while the phone
-        # is still moving to the ear.
-        await asyncio.sleep(settings.greeting_delay_secs)
-        try:
-            await asyncio.wait_for(tts_ready.wait(), timeout=10.0)
-        except TimeoutError:
-            print(
-                f"[greeting] TTS was not ready call={session.call_id or 'none'}",
-                flush=True,
-            )
-            return
-        task = running.get("task")
-        if task is None or not greeting:
-            print(
-                f"[greeting] not queued call={session.call_id or 'none'} "
-                f"task={'ready' if task else 'missing'} text={'ready' if greeting else 'missing'}",
-                flush=True,
-            )
-            return
-        try:
-            print(
-                f"[greeting] queueing call={session.call_id or 'none'} "
-                f"chars={len(greeting)}",
-                flush=True,
-            )
-            # append_to_context: the LLM sees its own opening line, so it continues
-            # the conversation instead of greeting a second time.
-            await task.queue_frames([TTSSpeakFrame(greeting, append_to_context=True)])
-            session.record("assistant", greeting)
-            print(
-                f"[greeting] queued call={session.call_id or 'none'}",
-                flush=True,
-            )
-        except Exception as exc:
-            print(
-                f"[greeting] queue failed call={session.call_id or 'none'} "
-                f"error={type(exc).__name__}: {exc}",
-                flush=True,
-            )
+    conversation = CallConversation(settings, session, channel="vobiz")
+    await conversation.load_context()
 
     async def on_stream_start(info: dict) -> None:
         session.stream_id = info.get("stream_id")
         session.vobiz_call_id = info.get("call_id")
-        session.note_stream()
         if session.vobiz_call_id and session.on_provider_id:
             session.on_provider_id(session.vobiz_call_id)
-        print(
-            f"[greeting] stream ready call={session.call_id or 'none'} "
-            f"greeting={'ready' if greeting else 'not configured'}",
-            flush=True,
-        )
-        if greeting:
-            pending = asyncio.create_task(speak_greeting())
-            background.add(pending)
-
-            def finish_greeting(completed: asyncio.Task) -> None:
-                background.discard(completed)
-                if not completed.cancelled() and completed.exception() is not None:
-                    print(
-                        f"[greeting] task failed call={session.call_id or 'none'} "
-                        f"error={completed.exception()}",
-                        flush=True,
-                    )
-
-            pending.add_done_callback(finish_greeting)
-        if session.call_id and bcrm.configured:
-            await asyncio.to_thread(bcrm.report_answered, session.call_id)
+        await conversation.on_audio_started()
 
     rate = settings.stream_sample_rate
     serializer = VobizFrameSerializer(
@@ -381,67 +296,7 @@ async def run_vobiz_agent(
             session_timeout=None,
         ),
     )
-
-    async def hang_up() -> None:
-        """Ask the CRM to drop the line. Blocking urllib, so off the event loop:
-        other calls on this replica are still streaming audio on it."""
-        if session.call_id and bcrm.configured:
-            await asyncio.to_thread(bcrm.request_hangup, session.call_id)
-
-    stt = build_sarvam_stt(settings)
-    llm = build_llm(settings, system_prompt=system_prompt)
-    closer = CallCloser(on_close=hang_up, session=session)
-    tts = build_sarvam_tts(settings)
-
-    @tts.event_handler("on_connected")
-    async def on_tts_connected(_service: SarvamTTSService) -> None:
-        tts_ready.set()
-        print(
-            f"[tts] Sarvam connected call={session.call_id or 'none'}",
-            flush=True,
-        )
-
-    context = LLMContext()
-    context_aggregator = build_context_aggregator(settings, context, greeting_first=bool(greeting))
-
-    pipeline = Pipeline(
-        [
-            transport.input(),
-            stt,
-            CallerLanguageFollower(initial=settings.sarvam_tts_language, tts=tts, session=session),
-            TerminalTranscriptLogger(source="sarvam", session=session),
-            context_aggregator.user(),
-            llm,
-            # Before the logger and the TTS: the end-call marker is stripped here,
-            # so neither the stored transcript nor the speaker ever sees it.
-            closer,
-            TerminalOpenAILogger(session=session),
-            tts,
-            transport.output(),
-            context_aggregator.assistant(),
-        ]
-    )
-    task = PipelineTask(
-        pipeline,
-        # No idle timeout: a customer thinking in silence is part of a call, not
-        # a reason to end one. Vobiz ends the stream when the line drops.
-        idle_timeout_secs=None,
-        params=PipelineParams(
-            audio_in_sample_rate=rate,
-            audio_out_sample_rate=rate,
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
-    )
-    running["task"] = task
-    runner = PipelineRunner(handle_sigint=False)
-    try:
-        await runner.run(task)
-    finally:
-        # In a `finally` on purpose: a call that ends because the customer hung up
-        # mid-sentence is the normal case, and its transcript is worth just as much
-        # as one that ended cleanly.
-        await report_call_outcome(settings, session)
+    await conversation.run(transport)
 
 
 async def report_call_outcome(settings: Settings, session: CallSession) -> None:
@@ -465,13 +320,21 @@ async def report_call_outcome(settings: Settings, session: CallSession) -> None:
     if settings.call_summary_enabled and transcript:
         # urllib is blocking, and this runs on the event loop that other calls on
         # this replica are still using for their audio. Off to a thread it goes.
-        result = await asyncio.to_thread(
-            outcome_module.summarize,
-            transcript,
-            api_key=settings.openai_api_key,
-            model=settings.call_summary_model,
-            base_url=settings.openai_base_url,
-        )
+        if settings.llm_provider == "anthropic":
+            result = await asyncio.to_thread(
+                outcome_module.summarize_with_claude,
+                transcript,
+                api_key=settings.anthropic_api_key,
+                model=settings.call_summary_model,
+            )
+        else:
+            result = await asyncio.to_thread(
+                outcome_module.summarize,
+                transcript,
+                api_key=settings.openai_api_key,
+                model=settings.call_summary_model,
+                base_url=settings.openai_base_url,
+            )
 
     await asyncio.to_thread(
         client.report_outcome,
