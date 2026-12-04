@@ -45,10 +45,6 @@ class CallSession:
     call_id: str | None = None
     stream_id: str | None = None
     vobiz_call_id: str | None = None
-    #: "vobiz" (a phone call) or "whatsapp" (a WhatsApp call over WebRTC).
-    channel: str = "vobiz"
-    #: Meta's call id ("wacid.…") for a WhatsApp call; None for Vobiz.
-    whatsapp_call_id: str | None = None
     #: Filled from the CRM's call context on connect, so the AI can greet the
     #: person by name and the transcript is attributable when it is reviewed.
     customer_name: str | None = None
