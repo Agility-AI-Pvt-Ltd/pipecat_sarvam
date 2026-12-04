@@ -13,7 +13,8 @@ dependencies = [
     # them back behind extras, as it did before 1.x.
     # Floor at 1.7: the turn-strategy and mute-strategy APIs used in agent.py.
     # `anthropic`: Claude for the call and its summary, when ANTHROPIC_API_KEY is set.
-    "pipecat-ai[sarvam,silero,openai,anthropic]>=1.7,<2",
+    # `webrtc` (aiortc): WhatsApp calls arrive as WebRTC — see whatsapp_call.py.
+    "pipecat-ai[sarvam,silero,openai,anthropic,webrtc]>=1.7,<2",
     "python-dotenv>=1.0.1",
 ]
 
