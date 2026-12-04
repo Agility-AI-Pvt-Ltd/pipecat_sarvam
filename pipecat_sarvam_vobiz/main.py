@@ -16,8 +16,6 @@ from loguru import logger
 from pipecat_sarvam_vobiz.agent import run_vobiz_agent
 from pipecat_sarvam_vobiz.call_session import CallRegistry, CallSession, CapacityError
 from pipecat_sarvam_vobiz.settings import Settings, load_settings
-from pipecat_sarvam_vobiz.whatsapp_call import WhatsAppCallManager
-from pipecat_sarvam_vobiz.whatsapp_routes import build_whatsapp_router
 
 load_dotenv(dotenv_path=Path.cwd() / ".env")
 settings = load_settings()
@@ -68,10 +66,6 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Pipecat Vobiz Voice Agent", lifespan=lifespan)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-
-#: WhatsApp calls share this process's capacity with phone calls.
-whatsapp_calls = WhatsAppCallManager(settings, registry)
-app.include_router(build_whatsapp_router(whatsapp_calls, settings))
 
 
 def _websocket_url(request: Request, settings: Settings, call_id: str | None) -> str:

@@ -94,18 +94,6 @@ class Settings:
     #: because the prompt asks for it; a cap this low would cut thinking off.
     anthropic_max_tokens: int = 1024
 
-    # --- WhatsApp calls (customer taps the call button in WhatsApp) ----------
-    # The CRM receives Meta's call webhook and asks this service for a WebRTC
-    # answer over /whatsapp/calls/*; the audio then flows straight between Meta
-    # and this process. Off: those routes refuse.
-    whatsapp_calls_enabled: bool = True
-    #: ICE servers for the WebRTC leg, comma-separated ("stun:…,turn:…"). On a
-    #: server behind Docker's NAT a TURN server is what makes media reliable;
-    #: STUN alone needs the container's UDP ports reachable (host networking).
-    whatsapp_ice_servers: tuple[str, ...] = ("stun:stun.l.google.com:19302",)
-    whatsapp_turn_username: str | None = field(default=None, repr=False)
-    whatsapp_turn_credential: str | None = field(default=None, repr=False)
-
     @property
     def stream_sample_rate(self) -> int:
         marker = "rate="
@@ -182,12 +170,4 @@ def load_settings() -> Settings:
         anthropic_api_key=anthropic_key,
         anthropic_model=anthropic_model,
         anthropic_max_tokens=int(os.getenv("ANTHROPIC_MAX_TOKENS", "1024")),
-        whatsapp_calls_enabled=_bool_env("WHATSAPP_CALLS_ENABLED", True),
-        whatsapp_ice_servers=tuple(
-            item.strip()
-            for item in os.getenv("WHATSAPP_ICE_SERVERS", "stun:stun.l.google.com:19302").split(",")
-            if item.strip()
-        ),
-        whatsapp_turn_username=os.getenv("WHATSAPP_TURN_USERNAME") or None,
-        whatsapp_turn_credential=os.getenv("WHATSAPP_TURN_CREDENTIAL") or None,
     )
