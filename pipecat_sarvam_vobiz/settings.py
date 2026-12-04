@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 def _bool_env(name: str, default: bool) -> bool:
@@ -83,6 +83,16 @@ class Settings:
     #: `gpt-4o-mini` does not exist on OpenRouter (there it is `openai/gpt-4o-mini`),
     #: so summaries failed quietly whenever the gateway changed.
     call_summary_model: str
+    # --- Claude ----------------------------------------------------------------
+    # Paste ANTHROPIC_API_KEY (and optionally ANTHROPIC_MODEL) and both the call
+    # and its summary run on Claude: LLM_PROVIDER "auto" picks Claude whenever
+    # its key is set. "openai" forces the OPENAI_* endpoint above.
+    llm_provider: str = "openai"
+    anthropic_api_key: str | None = field(default=None, repr=False)
+    anthropic_model: str = "claude-opus-5-5"
+    #: Room for the reply plus any thinking. The reply itself stays short
+    #: because the prompt asks for it; a cap this low would cut thinking off.
+    anthropic_max_tokens: int = 1024
 
     @property
     def stream_sample_rate(self) -> int:
@@ -98,6 +108,11 @@ class Settings:
 
 def load_settings() -> Settings:
     openai_model = os.getenv("OPENAI_MODEL", "openrouter/free")
+    anthropic_key = os.getenv("ANTHROPIC_API_KEY") or None
+    anthropic_model = os.getenv("ANTHROPIC_MODEL") or "claude-opus-5-5"
+    provider = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    if provider == "auto":
+        provider = "anthropic" if anthropic_key else "openai"
     return Settings(
         sarvam_api_key=os.getenv("SARVAM_API_KEY"),
         openai_api_key=os.getenv("OPENAI_API_KEY"),
@@ -149,5 +164,10 @@ def load_settings() -> Settings:
         call_connect_idle_secs=int(os.getenv("CALL_CONNECT_IDLE_SECS", "30")),
         call_media_idle_secs=int(os.getenv("CALL_MEDIA_IDLE_SECS", "45")),
         call_summary_enabled=_bool_env("CALL_SUMMARY_ENABLED", True),
-        call_summary_model=os.getenv("CALL_SUMMARY_MODEL") or openai_model,
+        call_summary_model=os.getenv("CALL_SUMMARY_MODEL")
+        or (anthropic_model if provider == "anthropic" else openai_model),
+        llm_provider=provider,
+        anthropic_api_key=anthropic_key,
+        anthropic_model=anthropic_model,
+        anthropic_max_tokens=int(os.getenv("ANTHROPIC_MAX_TOKENS", "1024")),
     )

@@ -34,6 +34,8 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
+from pipecat.services.anthropic.llm import AnthropicLLMService
+from pipecat.services.llm_service import LLMService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openrouter.llm import OpenRouterLLMService
 from pipecat.services.sarvam.stt import SarvamSTTService
@@ -123,8 +125,14 @@ def _is_openrouter(base_url: str) -> bool:
     return (urlparse(base_url).hostname or "").endswith("openrouter.ai")
 
 
-def build_llm(settings: Settings, *, system_prompt: str | None = None) -> OpenAILLMService:
-    """The model that decides what to say. Any OpenAI-compatible endpoint.
+def build_llm(settings: Settings, *, system_prompt: str | None = None) -> LLMService:
+    """The model that decides what to say: Claude, or any OpenAI-compatible endpoint.
+
+    Claude when `ANTHROPIC_API_KEY` is set (see `settings.llm_provider`), through
+    Pipecat's own Anthropic service. It sends the lowest thinking setting each
+    Claude model allows unless told otherwise, which is what a phone call wants:
+    the caller hears the answer sooner. No temperature: current Claude models no
+    longer take one.
 
     OpenRouter gets its own Pipecat service, which knows OpenRouter's quirks (it
     rewrites a second system message for Gemini models, which `openrouter/free`
@@ -137,6 +145,17 @@ def build_llm(settings: Settings, *, system_prompt: str | None = None) -> OpenAI
     a latency one — every extra sentence is the customer listening to TTS instead
     of answering.
     """
+    if settings.llm_provider == "anthropic":
+        if not settings.anthropic_api_key:
+            raise RuntimeError("LLM_PROVIDER is anthropic but ANTHROPIC_API_KEY is not set")
+        return AnthropicLLMService(
+            api_key=settings.anthropic_api_key,
+            settings=AnthropicLLMService.Settings(
+                model=settings.anthropic_model,
+                system_instruction=system_prompt or settings.system_prompt,
+                max_tokens=settings.anthropic_max_tokens,
+            ),
+        )
     if not settings.openai_api_key:
         raise RuntimeError(
             "OPENAI_API_KEY is required — with OPENAI_BASE_URL pointing at OpenRouter, "
@@ -465,13 +484,21 @@ async def report_call_outcome(settings: Settings, session: CallSession) -> None:
     if settings.call_summary_enabled and transcript:
         # urllib is blocking, and this runs on the event loop that other calls on
         # this replica are still using for their audio. Off to a thread it goes.
-        result = await asyncio.to_thread(
-            outcome_module.summarize,
-            transcript,
-            api_key=settings.openai_api_key,
-            model=settings.call_summary_model,
-            base_url=settings.openai_base_url,
-        )
+        if settings.llm_provider == "anthropic":
+            result = await asyncio.to_thread(
+                outcome_module.summarize_with_claude,
+                transcript,
+                api_key=settings.anthropic_api_key,
+                model=settings.call_summary_model,
+            )
+        else:
+            result = await asyncio.to_thread(
+                outcome_module.summarize,
+                transcript,
+                api_key=settings.openai_api_key,
+                model=settings.call_summary_model,
+                base_url=settings.openai_base_url,
+            )
 
     await asyncio.to_thread(
         client.report_outcome,

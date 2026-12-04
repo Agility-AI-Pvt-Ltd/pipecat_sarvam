@@ -110,6 +110,22 @@ caller's language and script; it sees their words, so it needs no extra signal.
 Supported: Hindi, English, Bengali, Gujarati, Kannada, Malayalam, Marathi, Odia,
 Punjabi, Tamil, Telugu.
 
+## Using Claude
+
+Paste two lines into `.env` and restart:
+
+```bash
+ANTHROPIC_API_KEY=sk-ant-...
+ANTHROPIC_MODEL=claude-opus-5-5   # any Claude model id
+```
+
+A set `ANTHROPIC_API_KEY` moves both the live conversation (Pipecat's
+`AnthropicLLMService`, at the lowest thinking setting the model allows) and the
+post-call summary (official `anthropic` SDK, structured output held to the CRM's
+outcome vocabulary) to Claude. Leave it blank to keep `OPENAI_*`;
+`LLM_PROVIDER=openai` forces the OpenAI-compatible path. `ANTHROPIC_MAX_TOKENS`
+(default 1024) caps reply plus thinking; the prompt keeps spoken replies short.
+
 ## Environment
 
 | Variable | Default | Notes |

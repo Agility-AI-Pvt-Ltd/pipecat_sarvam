@@ -147,6 +147,84 @@ def summarize(
     )
 
 
+def _outcome_schema() -> dict:
+    """The reply's shape, with the CRM's vocabularies as enums so Claude cannot
+    invent an outcome the CRM does not filter on."""
+    nullable = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+    return {
+        "type": "object",
+        "properties": {
+            "outcome": {"type": "string", "enum": list(OUTCOMES)},
+            "next_action": {"type": "string", "enum": list(NEXT_ACTIONS)},
+            "summary": {"type": "string"},
+            "requirements": {
+                "type": "object",
+                "properties": {key: nullable for key in REQUIREMENT_KEYS},
+                "required": list(REQUIREMENT_KEYS),
+                "additionalProperties": False,
+            },
+        },
+        "required": ["outcome", "next_action", "summary", "requirements"],
+        "additionalProperties": False,
+    }
+
+
+def summarize_with_claude(
+    transcript: str,
+    *,
+    api_key: str | None,
+    model: str,
+    timeout: float = 30.0,
+    client: object | None = None,
+) -> CallOutcome:
+    """`summarize`, on Claude through the official Anthropic SDK. Never raises.
+
+    Structured outputs hold the reply to the schema above, so no fence-stripping
+    is needed; the values are still checked against the vocabularies below.
+    """
+    import anthropic
+
+    text = (transcript or "").strip()
+    if not text or not api_key:
+        return CallOutcome()
+    if len(text) < 40:
+        return CallOutcome(
+            outcome="no_meaningful_conversation",
+            next_action="none",
+            summary="Call connected but no meaningful conversation took place.",
+        )
+    claude = client or anthropic.Anthropic(api_key=api_key, timeout=timeout)
+    try:
+        response = claude.messages.create(
+            model=model,
+            max_tokens=4096,
+            system=_PROMPT,
+            messages=[{"role": "user", "content": text[:12000]}],
+            output_config={"format": {"type": "json_schema", "schema": _outcome_schema()}},
+        )
+    except anthropic.APIStatusError as exc:
+        print(f"[outcome] summarisation failed: Claude {exc.status_code}: {exc.message}", flush=True)
+        return CallOutcome()
+    except anthropic.APIConnectionError as exc:
+        print(f"[outcome] summarisation failed: {exc}", flush=True)
+        return CallOutcome()
+    if response.stop_reason in ("refusal", "max_tokens"):
+        print(f"[outcome] summarisation stopped: {response.stop_reason}", flush=True)
+        return CallOutcome()
+    content = next((block.text for block in response.content if block.type == "text"), "")
+    parsed = _extract_json_object(content)
+    if not isinstance(parsed, dict):
+        return CallOutcome()
+    outcome = str(parsed.get("outcome") or "").strip()
+    next_action = str(parsed.get("next_action") or "").strip()
+    return CallOutcome(
+        outcome=outcome if outcome in OUTCOMES else None,
+        next_action=next_action if next_action in NEXT_ACTIONS else None,
+        summary=(str(parsed.get("summary") or "").strip() or None),
+        requirements=_requirements(parsed.get("requirements")),
+    )
+
+
 _EMPTY = {"", "null", "none", "unknown", "n/a", "na", "-"}
 
 
