@@ -268,3 +268,19 @@ file. If opened from disk, browser URL detection may not know the server host.
 Click `Start` to send a Vobiz-like `start` event and continuous 20 ms
 `audio/x-l16` microphone frames to `/vobiz/ws`. The page does not use
 client-side VAD; it streams until you click `Stop`.
+
+The page also measures each completed turn on the server: detected speech
+duration, speech end to final transcript (STT), final transcript to first LLM
+text, first LLM text to first output audio (TTS), and total speech end to first
+output audio. It shows per-turn values and current-session averages. Use **Save
+current average as baseline** to compare a later run; the baseline is stored in
+this browser's local storage. These times exclude WebSocket delivery, browser
+audio buffering, and speaker hardware delay. The browser test has no CRM call
+ID, so CRM greeting and outcome reporting are not included.
+
+BCRM's **AI Callback → Test call → Call me now** uses the real call script and
+Vobiz path. For those calls, the same per-turn timings plus CRM context-fetch,
+answered-report, and greeting-queue times are saved with the call outcome and
+shown in the BCRM test-call details after hangup. Only test calls collect these
+extra timings; they do not add a network request during a caller turn. Phone
+network and handset playback delay are not included in response time.
