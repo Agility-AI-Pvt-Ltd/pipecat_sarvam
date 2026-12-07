@@ -66,6 +66,7 @@ from pipecat_sarvam_vobiz.bcrm_client import BcrmClient
 from pipecat_sarvam_vobiz.call_closer import CallCloser
 from pipecat_sarvam_vobiz.call_session import CallSession
 from pipecat_sarvam_vobiz.language import CallerLanguageFollower
+from pipecat_sarvam_vobiz.latency import LatencyTracker, TimingProbe
 from pipecat_sarvam_vobiz.sarvam_tts import SarvamV3TTSService
 from pipecat_sarvam_vobiz.settings import Settings
 from pipecat_sarvam_vobiz.transcript_logger import TerminalOpenAILogger, TerminalTranscriptLogger
@@ -279,14 +280,21 @@ async def run_vobiz_agent(
     """
     session = session or CallSession()
     bcrm = BcrmClient(base_url=settings.bcrm_base_url, token=settings.internal_api_token)
+    test_metrics = websocket.query_params.get("test_metrics") == "1" and not session.call_id
 
     # Fetched before the LLM is built, because the system prompt is part of the
     # LLM's settings — it is who the bot is for the whole call.
     system_prompt = settings.system_prompt
     greeting: str | None = None
     if session.call_id and bcrm.configured:
+        context_started = time.monotonic()
         call_context = await asyncio.to_thread(bcrm.fetch_context, session.call_id)
         if call_context:
+            test_metrics = bool((call_context.get("metadata") or {}).get("test"))
+            if test_metrics:
+                session.latency_setup["context_fetch_ms"] = round(
+                    (time.monotonic() - context_started) * 1000
+                )
             session.customer_name = call_context.get("customer_name") or None
             # Spoken first, the moment the line opens. Every organisation calls
             # from one shared number, so the business name is the first thing the
@@ -307,6 +315,7 @@ async def run_vobiz_agent(
     #: Holds the greeting task so it is not garbage-collected mid-flight.
     background: set[asyncio.Task] = set()
     tts_ready = asyncio.Event()
+    audio_ready_at: float | None = None
 
     async def speak_greeting() -> None:
         # A beat after pickup, so the first syllable is not lost while the phone
@@ -337,6 +346,10 @@ async def run_vobiz_agent(
             # append_to_context: the LLM sees its own opening line, so it continues
             # the conversation instead of greeting a second time.
             await task.queue_frames([TTSSpeakFrame(greeting, append_to_context=True)])
+            if test_metrics and audio_ready_at is not None:
+                session.latency_setup["greeting_queued_ms"] = round(
+                    (time.monotonic() - audio_ready_at) * 1000
+                )
             session.record("assistant", greeting)
             print(
                 f"[greeting] queued call={session.call_id or 'none'}",
@@ -350,9 +363,12 @@ async def run_vobiz_agent(
             )
 
     async def on_stream_start(info: dict) -> None:
+        nonlocal audio_ready_at
         session.stream_id = info.get("stream_id")
         session.vobiz_call_id = info.get("call_id")
         session.note_stream()
+        if test_metrics:
+            audio_ready_at = time.monotonic()
         if session.vobiz_call_id and session.on_provider_id:
             session.on_provider_id(session.vobiz_call_id)
         print(
@@ -375,7 +391,12 @@ async def run_vobiz_agent(
 
             pending.add_done_callback(finish_greeting)
         if session.call_id and bcrm.configured:
+            report_started = time.monotonic()
             await asyncio.to_thread(bcrm.report_answered, session.call_id)
+            if test_metrics:
+                session.latency_setup["answered_report_ms"] = round(
+                    (time.monotonic() - report_started) * 1000
+                )
 
     rate = settings.stream_sample_rate
     serializer = VobizFrameSerializer(
@@ -422,24 +443,28 @@ async def run_vobiz_agent(
 
     context = LLMContext()
     context_aggregator = build_context_aggregator(settings, context, greeting_first=bool(greeting))
-
-    pipeline = Pipeline(
+    tracker = LatencyTracker(results=session.latency_turns) if test_metrics else None
+    processors = [transport.input(), stt]
+    if tracker:
+        processors.append(TimingProbe("stt", tracker))
+    processors.extend(
         [
-            transport.input(),
-            stt,
             CallerLanguageFollower(initial=settings.sarvam_tts_language, tts=tts, session=session),
             TerminalTranscriptLogger(source="sarvam", session=session),
-            context_aggregator.user(),
-            llm,
-            # Before the logger and the TTS: the end-call marker is stripped here,
-            # so neither the stored transcript nor the speaker ever sees it.
-            closer,
-            TerminalOpenAILogger(session=session),
-            tts,
-            transport.output(),
-            context_aggregator.assistant(),
         ]
     )
+    # The user aggregator broadcasts its VAD events upstream. Observe them here.
+    if tracker:
+        processors.append(TimingProbe("input", tracker))
+    processors.extend([context_aggregator.user(), llm])
+    if tracker:
+        processors.append(TimingProbe("llm", tracker))
+    # The closer strips the end-call marker before it reaches the speaker.
+    processors.extend([closer, TerminalOpenAILogger(session=session), tts])
+    if tracker:
+        processors.append(TimingProbe("audio", tracker))
+    processors.extend([transport.output(), context_aggregator.assistant()])
+    pipeline = Pipeline(processors)
     task = PipelineTask(
         pipeline,
         # No idle timeout: a customer thinking in silence is part of a call, not
@@ -500,6 +525,18 @@ async def report_call_outcome(settings: Settings, session: CallSession) -> None:
                 base_url=settings.openai_base_url,
             )
 
+    metadata = {
+        "stream_id": session.stream_id,
+        "vobiz_call_id": session.vobiz_call_id,
+        "turns": len(session.turns),
+        "language": session.language,
+        "requirements": result.requirements,
+    }
+    if session.latency_turns:
+        metadata["latency_turns"] = session.latency_turns
+    if session.latency_setup:
+        metadata["latency_setup"] = session.latency_setup
+
     await asyncio.to_thread(
         client.report_outcome,
         session.call_id,
@@ -508,14 +545,5 @@ async def report_call_outcome(settings: Settings, session: CallSession) -> None:
         summary=result.summary,
         transcript=transcript or None,
         duration_seconds=session.duration_seconds(),
-        metadata={
-            "stream_id": session.stream_id,
-            "vobiz_call_id": session.vobiz_call_id,
-            "turns": len(session.turns),
-            "language": session.language,
-            # What the caller asked for, when the call collected it. The CRM
-            # writes these onto the contact and its WhatsApp agent sends
-            # matching homes; only keys the model filled in are present.
-            "requirements": result.requirements,
-        },
+        metadata=metadata,
     )

@@ -61,6 +61,9 @@ class CallSession:
     disconnect: Closer | None = None
     on_provider_id: Callable[[str], None] | None = None
     turns: list[TranscriptTurn] = field(default_factory=list)
+    #: Test-call timings travel with the call and are reported after hangup.
+    latency_turns: list[dict] = field(default_factory=list)
+    latency_setup: dict[str, int] = field(default_factory=dict)
 
     def touch(self) -> None:
         self.last_activity_at = time.time()

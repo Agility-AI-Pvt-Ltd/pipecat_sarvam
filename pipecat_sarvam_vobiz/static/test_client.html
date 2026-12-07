@@ -131,6 +131,55 @@
         letter-spacing: 0;
       }
 
+      .metric-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+        margin: 10px 0 14px;
+      }
+
+      .metric {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 12px;
+        background: #111715;
+      }
+
+      .metric span, .metric small {
+        display: block;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .metric strong {
+        display: block;
+        margin: 6px 0;
+        font-size: 22px;
+      }
+
+      .metric small.better { color: var(--accent); }
+      .metric small.worse { color: var(--danger); }
+
+      .section-heading {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-top: 20px;
+      }
+
+      .section-heading h2 { margin: 0; font-size: 18px; }
+      .section-heading .actions { display: flex; gap: 8px; }
+      .section-heading button { height: 34px; font-size: 12px; }
+      .hint { color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+      .table-wrap { overflow-x: auto; margin: 12px 0 16px; }
+      table { width: 100%; border-collapse: collapse; font-size: 12px; }
+      th, td { padding: 9px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+      th:first-child, td:first-child { text-align: left; }
+      th { color: var(--muted); font-weight: 600; }
+      td.transcript { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+
       .stt {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -200,6 +249,10 @@
         .stt {
           grid-template-columns: 1fr;
         }
+
+        .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+        .section-heading { align-items: flex-start; flex-direction: column; }
       }
     </style>
   </head>
@@ -225,6 +278,28 @@
           <div class="stt-box"><span>Input Transcript Partial</span><strong id="sttPartial">-</strong></div>
           <div class="stt-box"><span>Input Transcript Final</span><strong id="sttFinal">-</strong></div>
         </div>
+        <div class="section-heading">
+          <h2>Turn latency</h2>
+          <div class="actions">
+            <button id="saveBaseline" class="secondary" disabled>Save current average as baseline</button>
+            <button id="clearBaseline" class="secondary">Clear baseline</button>
+          </div>
+        </div>
+        <p class="hint">Measured on the server from detected speech end to the first generated audio frame. Lower is faster. Averages use completed turns in this session; the saved baseline stays in this browser for later comparisons. Browser playback and speaker delay are not included.</p>
+        <div class="metric-grid">
+          <div class="metric"><span>Response latency</span><strong id="responseMetric">—</strong><small id="responseCompare">Waiting for a turn</small></div>
+          <div class="metric"><span>Speech duration</span><strong id="speechMetric">—</strong><small id="speechCompare">—</small></div>
+          <div class="metric"><span>Speech end → transcript</span><strong id="sttMetric">—</strong><small id="sttCompare">—</small></div>
+          <div class="metric"><span>Transcript → first LLM text</span><strong id="llmMetric">—</strong><small id="llmCompare">—</small></div>
+          <div class="metric"><span>First LLM text → audio</span><strong id="ttsMetric">—</strong><small id="ttsCompare">—</small></div>
+          <div class="metric"><span>Completed turns</span><strong id="turnCount">0</strong><small>Current session</small></div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Turn / transcript</th><th>Response</th><th>Speech</th><th>STT</th><th>LLM</th><th>TTS</th></tr></thead>
+            <tbody id="turnRows"><tr><td colspan="6">Speak to see measurements here.</td></tr></tbody>
+          </table>
+        </div>
         <div class="raw-title">Input Transcript Raw Result</div>
         <pre id="sttRaw"></pre>
         <pre id="log"></pre>
@@ -235,6 +310,8 @@
       const TARGET_RATE = 16000;
       const FRAME_SAMPLES = 320;
       const FRAME_BYTES = FRAME_SAMPLES * 2;
+      const BASELINE_KEY = "voice-test-latency-baseline-v1";
+      const METRIC_KEYS = ["response", "speech", "stt", "llm", "tts"];
 
       const elements = {
         wsUrl: document.getElementById("wsUrl"),
@@ -248,6 +325,10 @@
         sttFinal: document.getElementById("sttFinal"),
         sttRaw: document.getElementById("sttRaw"),
         log: document.getElementById("log"),
+        turnRows: document.getElementById("turnRows"),
+        turnCount: document.getElementById("turnCount"),
+        saveBaseline: document.getElementById("saveBaseline"),
+        clearBaseline: document.getElementById("clearBaseline"),
       };
 
       const state = {
@@ -269,6 +350,8 @@
         },
         pcmQueue: new Uint8Array(0),
         playbackTime: 0,
+        turnMetrics: [],
+        baseline: loadBaseline(),
       };
 
       elements.wsUrl.value = defaultWsUrl();
@@ -276,11 +359,14 @@
 
       elements.startBtn.addEventListener("click", start);
       elements.stopBtn.addEventListener("click", stop);
+      elements.saveBaseline.addEventListener("click", saveBaseline);
+      elements.clearBaseline.addEventListener("click", clearBaseline);
+      renderMetrics();
 
       function defaultWsUrl() {
         const protocol = location.protocol === "https:" ? "wss:" : "ws:";
         const host = location.host || "127.0.0.1:8000";
-        return `${protocol}//${host}/vobiz/ws`;
+        return `${protocol}//${host}/vobiz/ws?test_metrics=1`;
       }
 
       async function start() {
@@ -493,6 +579,12 @@
           return;
         }
 
+        if (message.event === "turnMetrics" && message.metrics) {
+          state.turnMetrics.push(message.metrics);
+          renderMetrics();
+          return;
+        }
+
         if (message.event === "clearAudio") {
           state.playbackTime = state.audioContext.currentTime;
           log("received clearAudio");
@@ -643,12 +735,91 @@
         state.resampler.remainder = new Float32Array(0);
         state.resampler.sourcePosition = 0;
         state.pcmQueue = new Uint8Array(0);
+        state.turnMetrics = [];
         elements.sent.textContent = "0";
         elements.received.textContent = "0";
         elements.sttPartial.textContent = "-";
         elements.sttFinal.textContent = "-";
         elements.sttRaw.textContent = "";
         elements.log.textContent = "";
+        renderMetrics();
+      }
+
+      function loadBaseline() {
+        try {
+          const saved = JSON.parse(localStorage.getItem(BASELINE_KEY));
+          return saved && typeof saved === "object" ? saved : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function average(key) {
+        const values = state.turnMetrics.map((turn) => turn[`${key}_ms`]).filter(Number.isFinite);
+        if (!values.length) return null;
+        return Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
+      }
+
+      function saveBaseline() {
+        const baseline = {};
+        for (const key of METRIC_KEYS) baseline[key] = average(key);
+        baseline.turns = state.turnMetrics.length;
+        baseline.savedAt = new Date().toISOString();
+        try {
+          localStorage.setItem(BASELINE_KEY, JSON.stringify(baseline));
+          state.baseline = baseline;
+          renderMetrics();
+        } catch (error) {
+          log(`could not save baseline: ${error.message || error}`);
+        }
+      }
+
+      function clearBaseline() {
+        try { localStorage.removeItem(BASELINE_KEY); } catch { /* unavailable storage */ }
+        state.baseline = null;
+        renderMetrics();
+      }
+
+      function formatMs(value) {
+        return Number.isFinite(value) ? `${value} ms` : "—";
+      }
+
+      function renderMetrics() {
+        elements.turnCount.textContent = String(state.turnMetrics.length);
+        elements.saveBaseline.disabled = state.turnMetrics.length === 0;
+        elements.clearBaseline.disabled = !state.baseline;
+        for (const key of METRIC_KEYS) {
+          const mean = average(key);
+          const value = document.getElementById(`${key}Metric`);
+          const comparison = document.getElementById(`${key}Compare`);
+          value.textContent = formatMs(mean);
+          comparison.className = "";
+          const previous = state.baseline && state.baseline[key];
+          if (Number.isFinite(mean) && Number.isFinite(previous) && previous > 0) {
+            const change = Math.round(((mean - previous) / previous) * 100);
+            comparison.textContent = `${change < 0 ? "↓" : change > 0 ? "↑" : "="} ${Math.abs(change)}% vs baseline (${formatMs(previous)})`;
+            if (key !== "speech") comparison.className = change < 0 ? "better" : change > 0 ? "worse" : "";
+          } else {
+            comparison.textContent = state.baseline ? "Baseline has no value" : "No baseline saved";
+          }
+        }
+
+        elements.turnRows.replaceChildren();
+        if (!state.turnMetrics.length) {
+          const row = elements.turnRows.insertRow();
+          const cell = row.insertCell();
+          cell.colSpan = 6;
+          cell.textContent = "Speak to see measurements here.";
+          return;
+        }
+        for (const turn of [...state.turnMetrics].reverse()) {
+          const row = elements.turnRows.insertRow();
+          const transcript = row.insertCell();
+          transcript.className = "transcript";
+          transcript.textContent = `#${turn.turn}: ${turn.transcript || "(no transcript)"}`;
+          transcript.title = turn.transcript || "";
+          for (const key of METRIC_KEYS) row.insertCell().textContent = formatMs(turn[`${key}_ms`]);
+        }
       }
 
       function isOpen() {
