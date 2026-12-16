@@ -18,6 +18,7 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from typing import Any
 
 #: Constrained vocabulary. An open-ended `outcome` string would put free text into
 #: a column the CRM filters and reports on, and every call would invent a new
@@ -62,10 +63,17 @@ _PROMPT = (
     "Each value is a short English phrase in the customer's own terms (for example "
     '"80 lakh to 1 crore", "3 BHK", "Sector 62, Noida", "within 3 months", '
     '"buy" or "rent"), or null if the customer did not say it. Never guess.\n'
+    "requirements also has a key other: a list of {name, value} pairs for anything "
+    "else the customer said they need or prefer for the property or the purchase, "
+    'for example {"name": "Home loan", "value": "needs a loan"}, '
+    '{"name": "Furnishing", "value": "fully furnished"}, {"name": "Floor", "value": '
+    '"not ground floor"}, {"name": "Parking", "value": "2 cars"}. Use a short English '
+    "name and a short English value. Only what the customer actually said; an empty "
+    "list if nothing else.\n"
     "If the customer said they were busy, driving or in a meeting and the call ended "
     "there, use outcome customer_busy and next_action send_details.\n"
     "If the call had no real conversation, use outcome no_meaningful_conversation, "
-    "next_action none and all requirements null."
+    "next_action none, all requirements null and other an empty list."
 )
 
 
@@ -74,8 +82,9 @@ class CallOutcome:
     outcome: str | None = None
     next_action: str | None = None
     summary: str | None = None
-    #: Only the keys the customer actually gave; empty when none.
-    requirements: dict[str, str] = field(default_factory=dict)
+    #: Only the keys the customer actually gave; empty when none. Anything beyond
+    #: the fixed keys is under "other", as {name: value}, named by the model.
+    requirements: dict[str, Any] = field(default_factory=dict)
 
 
 def summarize(
@@ -159,8 +168,22 @@ def _outcome_schema() -> dict:
             "summary": {"type": "string"},
             "requirements": {
                 "type": "object",
-                "properties": {key: nullable for key in REQUIREMENT_KEYS},
-                "required": list(REQUIREMENT_KEYS),
+                "properties": {
+                    **{key: nullable for key in REQUIREMENT_KEYS},
+                    "other": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "value": {"type": "string"},
+                            },
+                            "required": ["name", "value"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": [*REQUIREMENT_KEYS, "other"],
                 "additionalProperties": False,
             },
         },
@@ -228,11 +251,39 @@ def summarize_with_claude(
 _EMPTY = {"", "null", "none", "unknown", "n/a", "na", "-"}
 
 
-def _requirements(value: object) -> dict[str, str]:
-    """The known keys with real values, each trimmed to a sane length."""
+#: At most this many extra details from one call, so a rambling call cannot
+#: flood the customer's profile.
+MAX_OTHER = 12
+
+
+def _other(value: object) -> dict[str, str]:
+    """The model's extra details as {name: value}. Accepts the list of pairs the
+    prompt asks for, or a plain object; drops empty and over-long entries."""
+    pairs: list[tuple[object, object]] = []
+    if isinstance(value, list):
+        pairs = [(item.get("name"), item.get("value")) for item in value if isinstance(item, dict)]
+    elif isinstance(value, dict):
+        pairs = list(value.items())
+    cleaned: dict[str, str] = {}
+    for raw_name, raw_value in pairs:
+        if raw_name is None or raw_value is None or isinstance(raw_value, (dict, list)):
+            continue
+        name = " ".join(str(raw_name).split())[:40]
+        text = " ".join(str(raw_value).split())[:120]
+        if not name or text.lower() in _EMPTY or name.lower() in REQUIREMENT_KEYS:
+            continue
+        cleaned[name[0].upper() + name[1:]] = text
+        if len(cleaned) >= MAX_OTHER:
+            break
+    return cleaned
+
+
+def _requirements(value: object) -> dict[str, Any]:
+    """The known keys with real values, each trimmed to a sane length, plus
+    `other` when the customer mentioned anything beyond them."""
     if not isinstance(value, dict):
         return {}
-    cleaned: dict[str, str] = {}
+    cleaned: dict[str, Any] = {}
     for key in REQUIREMENT_KEYS:
         raw = value.get(key)
         if raw is None or isinstance(raw, (dict, list)):
@@ -240,6 +291,9 @@ def _requirements(value: object) -> dict[str, str]:
         text = " ".join(str(raw).split())[:80]
         if text.lower() not in _EMPTY:
             cleaned[key] = text
+    other = _other(value.get("other"))
+    if other:
+        cleaned["other"] = other
     return cleaned
 
 

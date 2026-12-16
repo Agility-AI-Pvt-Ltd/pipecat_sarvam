@@ -74,3 +74,32 @@ def test_a_refused_or_empty_summary_is_an_empty_outcome() -> None:
     fake = FakeClaude({}, stop_reason="refusal")
     assert outcome.summarize_with_claude(TRANSCRIPT, api_key="k", model="m", client=fake) == outcome.CallOutcome()
     assert outcome.summarize_with_claude("", api_key="k", model="m", client=fake) == outcome.CallOutcome()
+
+
+def test_anything_else_the_customer_needs_comes_back_as_named_details() -> None:
+    fake = FakeClaude({
+        "outcome": "interested",
+        "next_action": "send_details",
+        "summary": "Wants to buy a 3 BHK in Noida with a home loan.",
+        "requirements": {
+            "budget": None, "bhk": "3 BHK", "locality": "Noida", "move_in": None, "purpose": "buy",
+            "other": [
+                {"name": "home loan", "value": "needs a loan"},
+                {"name": "Parking", "value": "2 cars"},
+                {"name": "Floor", "value": "unknown"},
+                {"name": "bhk", "value": "3"},
+            ],
+        },
+    })
+    result = outcome.summarize_with_claude(TRANSCRIPT, api_key="k", model="claude-haiku-5-5", client=fake)
+    assert result.requirements["other"] == {"Home loan": "needs a loan", "Parking": "2 cars"}
+    schema = fake.requests[0]["output_config"]["format"]["schema"]
+    assert "other" in schema["properties"]["requirements"]["required"]
+
+
+def test_no_extra_details_means_no_other_key() -> None:
+    assert outcome._requirements({"bhk": "2 BHK", "other": []}) == {"bhk": "2 BHK"}
+    assert outcome._requirements({"bhk": "2 BHK", "other": {"Lift": "must have"}}) == {
+        "bhk": "2 BHK",
+        "other": {"Lift": "must have"},
+    }
