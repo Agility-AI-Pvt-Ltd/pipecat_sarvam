@@ -7,6 +7,7 @@ sent to Sarvam" and the hangup. Two probes share one `CallStats`:
   frame from the phone, and the events that travel *upstream* to it: the caller
   starting and stopping speaking, the AI starting and stopping speaking,
   interruptions, mute changes and errors.
+* `CallMonitor(stage="heard")`, right after Sarvam STT, logs what it heard.
 * `CallMonitor(stage="out")`, between Sarvam TTS and the transport output, sees
   the AI's voice as Sarvam produces it.
 
@@ -135,16 +136,24 @@ class CallMonitor(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         try:
-            if self._stage == "in":
-                self._observe_in(frame, direction)
-            else:
-                self._observe_out(frame, direction)
+            self.observe(frame, direction)
         except Exception as exc:  # noqa: BLE001  - logging must never break a call
             print(
                 f"[call {self._stats.call_id}] monitor error {type(exc).__name__}: {exc}",
                 flush=True,
             )
         await self.push_frame(frame, direction)
+
+    def observe(self, frame: Frame, direction: FrameDirection) -> None:
+        if self._stage == "in":
+            self._observe_in(frame, direction)
+        elif self._stage == "heard":
+            # Right after STT: the only place transcripts pass.
+            if isinstance(frame, TranscriptionFrame):
+                self._stats.transcripts += 1
+                self._stats.log(f"heard: {frame.text.strip()[:160]!r} lang={frame.language}")
+        else:
+            self._observe_out(frame, direction)
 
     # --- the phone side ---------------------------------------------------------
 
@@ -182,9 +191,6 @@ class CallMonitor(FrameProcessor):
             # starts is still reported as a stall.
             s.tts_requested_at = s.tts_requested_at or time.monotonic()
             s.log(f"AI asked to say {len(frame.text)} chars (greeting)")
-        elif isinstance(frame, TranscriptionFrame):
-            s.transcripts += 1
-            s.log(f"heard: {frame.text.strip()[:160]!r} lang={frame.language}")
         elif isinstance(frame, UserMuteStartedFrame):
             s.user_muted = True
             s.log("caller muted (AI is protecting its greeting/reply)")

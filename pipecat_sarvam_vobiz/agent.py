@@ -340,8 +340,7 @@ async def run_vobiz_agent(
             return
         try:
             print(
-                f"[greeting] queueing call={session.call_id or 'none'} "
-                f"chars={len(greeting)}",
+                f"[greeting] queueing call={session.call_id or 'none'} chars={len(greeting)}",
                 flush=True,
             )
             # append_to_context: the LLM sees its own opening line, so it continues
@@ -448,7 +447,12 @@ async def run_vobiz_agent(
     # Logs what the call is doing every few seconds: audio from the phone, the
     # caller speaking (or noise), the AI's voice from Sarvam. See call_monitor.
     stats = CallStats(call_id=session.call_id or "none")
-    processors = [transport.input(), CallMonitor(stats, stage="in"), stt]
+    processors = [
+        transport.input(),
+        CallMonitor(stats, stage="in"),
+        stt,
+        CallMonitor(stats, stage="heard"),
+    ]
     if tracker:
         processors.append(TimingProbe("stt", tracker))
     processors.extend(
@@ -484,6 +488,34 @@ async def run_vobiz_agent(
         ),
     )
     running["task"] = task
+
+    async def end_pipeline(reason: str) -> None:
+        """Stop this call's pipeline so the outcome is reported and the slot freed.
+
+        Vobiz does not always send a `stop` event when the phone hangs up: on an
+        outbound call the media simply stops and the socket stays open. Then
+        only the idle reaper notices, and closing the socket alone does not
+        stop a Pipecat pipeline (no idle timeout, on purpose). Without this the
+        call runs forever: no transcript reaches the CRM and the slot is lost.
+        """
+        if task.has_finished():
+            return
+        print(f"[pipeline] ending call={session.call_id or 'none'} reason={reason}", flush=True)
+        await task.cancel()
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(_transport, _client) -> None:
+        await end_pipeline("websocket closed")
+
+    close_socket = session.disconnect
+
+    async def disconnect_and_end() -> None:
+        # Used by the idle reaper and the /vobiz/hangup endpoint.
+        if close_socket is not None:
+            await close_socket()
+        await end_pipeline("hangup or idle")
+
+    session.disconnect = disconnect_and_end
     runner = PipelineRunner(handle_sigint=False)
     try:
         await runner.run(task)
