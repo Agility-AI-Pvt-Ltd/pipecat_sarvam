@@ -40,7 +40,11 @@ async def _reap_idle_sessions() -> None:
     while True:
         await asyncio.sleep(5)
         for token, closer in registry.pop_idle():
-            print(f"[vobiz] idle-reap token={token}", flush=True)
+            print(
+                f"[vobiz] idle-reap token={token} "
+                f"(no audio from Vobiz for {settings.call_media_idle_secs}s, or never started)",
+                flush=True,
+            )
             if closer is not None:
                 try:
                     await closer()
