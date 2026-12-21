@@ -10,6 +10,7 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     InputAudioRawFrame,
     InterruptionFrame,
+    TranscriptionFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -38,11 +39,9 @@ def _monitor(stage: str, stats: CallStats) -> CallMonitor:
 
 
 def _feed(monitor: CallMonitor, frames: list) -> None:
-    observe = monitor._observe_in if monitor._stage == "in" else monitor._observe_out
-
     async def run():  # the heartbeat task needs a running loop
         for frame in frames:
-            observe(frame, FrameDirection.DOWNSTREAM)
+            monitor.observe(frame, FrameDirection.DOWNSTREAM)
 
     asyncio.run(run())
 
@@ -68,6 +67,14 @@ def test_the_phone_side_is_counted_and_logged(capsys) -> None:
     assert "caller started speaking" in out and "caller stopped speaking" in out
     assert "interruption #1" in out and "AI asked to say" in out
     assert stats.tts_requested_at is not None
+
+
+def test_what_stt_heard_is_counted_right_after_stt(capsys) -> None:
+    stats = CallStats(call_id="c4")
+    _feed(_monitor("heard", stats), [TranscriptionFrame("यस।", "u", "2026-12-21T06:48:20")])
+    _feed(_monitor("in", stats), [TranscriptionFrame("ignored here", "u", "t")])
+    assert stats.transcripts == 1
+    assert "heard: 'यस।'" in capsys.readouterr().out
 
 
 def test_the_ai_voice_is_measured(capsys) -> None:
