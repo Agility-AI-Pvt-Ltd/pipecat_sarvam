@@ -64,6 +64,7 @@ except ImportError:  # pragma: no cover - compatibility with older Pipecat relea
 from pipecat_sarvam_vobiz import outcome as outcome_module
 from pipecat_sarvam_vobiz.bcrm_client import BcrmClient
 from pipecat_sarvam_vobiz.call_closer import CallCloser
+from pipecat_sarvam_vobiz.call_monitor import CallMonitor, CallStats
 from pipecat_sarvam_vobiz.call_session import CallSession
 from pipecat_sarvam_vobiz.language import CallerLanguageFollower
 from pipecat_sarvam_vobiz.latency import LatencyTracker, TimingProbe
@@ -444,7 +445,10 @@ async def run_vobiz_agent(
     context = LLMContext()
     context_aggregator = build_context_aggregator(settings, context, greeting_first=bool(greeting))
     tracker = LatencyTracker(results=session.latency_turns) if test_metrics else None
-    processors = [transport.input(), stt]
+    # Logs what the call is doing every few seconds: audio from the phone, the
+    # caller speaking (or noise), the AI's voice from Sarvam. See call_monitor.
+    stats = CallStats(call_id=session.call_id or "none")
+    processors = [transport.input(), CallMonitor(stats, stage="in"), stt]
     if tracker:
         processors.append(TimingProbe("stt", tracker))
     processors.extend(
@@ -460,7 +464,9 @@ async def run_vobiz_agent(
     if tracker:
         processors.append(TimingProbe("llm", tracker))
     # The closer strips the end-call marker before it reaches the speaker.
-    processors.extend([closer, TerminalOpenAILogger(session=session), tts])
+    processors.extend(
+        [closer, TerminalOpenAILogger(session=session), tts, CallMonitor(stats, stage="out")]
+    )
     if tracker:
         processors.append(TimingProbe("audio", tracker))
     processors.extend([transport.output(), context_aggregator.assistant()])
@@ -481,6 +487,14 @@ async def run_vobiz_agent(
     runner = PipelineRunner(handle_sigint=False)
     try:
         await runner.run(task)
+        print(f"[pipeline] finished call={session.call_id or 'none'}", flush=True)
+    except Exception as exc:
+        print(
+            f"[pipeline] crashed call={session.call_id or 'none'} "
+            f"error={type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        raise
     finally:
         # In a `finally` on purpose: a call that ends because the customer hung up
         # mid-sentence is the normal case, and its transcript is worth just as much
