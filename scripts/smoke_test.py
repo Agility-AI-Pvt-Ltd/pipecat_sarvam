@@ -35,6 +35,9 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pipecat_sarvam_vobiz import call_auth  # noqa: E402
+
 RATE = 16000
 FRAME_BYTES = RATE * 2 // 50  # 20 ms of 16-bit mono
 CALLER_LINE = "Hello, mujhe Noida mein 3BHK flat chahiye, budget ek crore hai."
@@ -304,7 +307,16 @@ def main() -> int:
             print("\n[3] skipped — needs Sarvam TTS to synthesise the caller")
             call_ok = False
         else:
-            call_ok = asyncio.run(check_call(env, args.url, caller_pcm))
+            url = args.url
+            secret = env.get("INTERNAL_API_TOKEN")
+            if secret:
+                # The agent only accepts signed streams; sign this one as an
+                # inbound call, so nothing is reported to the CRM.
+                token = call_auth.stream_token(
+                    secret, call_id=None, vobiz_call_id=f"smoke-{int(time.time())}"
+                )
+                url += ("&" if "?" in url else "?") + f"token={token}"
+            call_ok = asyncio.run(check_call(env, url, caller_pcm))
 
     passed = llm_ok and caller_pcm is not None and call_ok
     print("\nRESULT:", "all layers passed" if passed else "something failed — see above")
