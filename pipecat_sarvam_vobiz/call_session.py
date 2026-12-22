@@ -55,8 +55,9 @@ class CallSession:
     answered_at: float | None = None
     last_activity_at: float = field(default_factory=time.time)
     stream_started: bool = False
-    #: False for browser-test / smoke / random internet sockets. They may still
-    #: run a pipeline, but they must not fill the admission ceiling.
+    #: False only for local test clients (`ALLOW_UNSIGNED_STREAMS`). They may
+    #: still run a pipeline, but they must not fill the admission ceiling. An
+    #: inbound call has no `call_id` and does count.
     counts_toward_capacity: bool = True
     disconnect: Closer | None = None
     on_provider_id: Callable[[str], None] | None = None
@@ -181,7 +182,6 @@ class CallRegistry:
     def activate(self, token: str, session: CallSession) -> None:
         """The stream opened: turn the reservation into a live call."""
         session.touch()
-        session.counts_toward_capacity = bool(session.call_id) and session.counts_toward_capacity
         with self._lock:
             self._reservations.pop(token, None)
             if session.counts_toward_capacity:
@@ -190,6 +190,10 @@ class CallRegistry:
             else:
                 self._probes[token] = session
                 self._active.pop(token, None)
+
+    def is_live(self, token: str) -> bool:
+        with self._lock:
+            return token in self._active
 
     def bind_vobiz_id(self, token: str, vobiz_call_id: str | None) -> None:
         provider_id = (vobiz_call_id or "").strip()

@@ -174,10 +174,23 @@ models think before the first word, and on a phone call that is dead air.
 
 - `GET /health` - service health.
 - `GET /metrics` - live capacity: `active_calls`, `reserved_slots`, `capacity`, `accepting`.
-- `GET /test` - browser WebSocket test client for microphone streaming.
+- `GET /test` - browser WebSocket test client; 404 unless `ALLOW_UNSIGNED_STREAMS=true`.
 - `POST /vobiz/answer` - returns Vobiz XML with realtime bidirectional `<Stream>`.
 - `POST /vobiz/hangup` - logs Vobiz hangup webhook payload.
-- `WS /vobiz/ws` - Vobiz realtime audio stream endpoint.
+- `WS /vobiz/ws` - Vobiz realtime audio stream endpoint. Needs a signed token.
+
+## Who may open a stream
+
+The address is public and every stream costs Sarvam and LLM usage, so
+`/vobiz/answer` hangs up unless the call is proven real, and `/vobiz/ws` refuses
+any socket without the 60-second token that `/vobiz/answer` issues:
+
+- **Outbound:** the CRM signs the answer URL (`&token=`) with `INTERNAL_API_TOKEN`.
+- **Inbound:** Vobiz is asked whether the `CallUUID` is live. This needs
+  `VOBIZ_AUTH_ID` and `VOBIZ_AUTH_TOKEN`; without them inbound calls are refused.
+
+Without `INTERNAL_API_TOKEN` every call is refused. For local testing set
+`ALLOW_UNSIGNED_STREAMS=true`; never on a public server. See `call_auth.py`.
 
 ## Ending a call
 
@@ -211,9 +224,9 @@ CRM (bcrm-backend)          this service
 ```
 
 The CRM asks Vobiz to dial, pointing the `answer_url` at this service with a
-`?call_id=` attached. Vobiz fetches that URL when the customer picks up, this
-service returns the `<Stream>` XML with the same `call_id` forwarded onto the
-WebSocket URL, and from then on the media flows here while **call status
+`?call_id=` and a signed `token` attached. Vobiz fetches that URL when the
+customer picks up, this service returns the `<Stream>` XML with a stream token
+naming the same call on the WebSocket URL, and from then on the media flows here while **call status
 callbacks go to the CRM instead**. Splitting them that way keeps a business API
 out of the audio path.
 
@@ -256,7 +269,7 @@ calls are being refused and the fleet needs another replica.
 
 ## Browser Test Client
 
-With the FastAPI server running, open:
+With `ALLOW_UNSIGNED_STREAMS=true` in your local `.env` and the server running, open:
 
 ```text
 http://127.0.0.1:8000/test

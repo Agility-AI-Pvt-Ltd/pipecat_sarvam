@@ -6,13 +6,14 @@ import logging
 from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
-from urllib.parse import urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, Response, WebSocket
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse
 from loguru import logger
 
+from pipecat_sarvam_vobiz import call_auth
 from pipecat_sarvam_vobiz.agent import run_vobiz_agent
 from pipecat_sarvam_vobiz.call_session import CallRegistry, CallSession, CapacityError
 from pipecat_sarvam_vobiz.settings import Settings, load_settings
@@ -32,6 +33,11 @@ registry = CallRegistry(
     max_concurrent=settings.max_concurrent_calls,
     connect_idle_seconds=settings.call_connect_idle_secs,
     media_idle_seconds=settings.call_media_idle_secs,
+)
+live_calls = call_auth.VobizLiveCalls(
+    base_url=settings.vobiz_base_url,
+    auth_id=settings.vobiz_auth_id,
+    auth_token=settings.vobiz_auth_token,
 )
 
 
@@ -72,13 +78,11 @@ app = FastAPI(title="Pipecat Vobiz Voice Agent", lifespan=lifespan)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
-def _websocket_url(request: Request, settings: Settings, call_id: str | None) -> str:
-    """Build the `wss://` URL Vobiz should stream to, carrying the call id.
+def _websocket_url(request: Request, settings: Settings, token: str | None) -> str:
+    """Build the `wss://` URL Vobiz should stream to, carrying the call's token.
 
-    The call id arrives here as a query parameter on the answer URL — the CRM put
-    it there when it asked Vobiz to dial — and is forwarded onto the WebSocket
-    URL. That is the whole mechanism by which this service knows which CRM record
-    a stream belongs to; Vobiz's own `callId` identifies the *phone call*, not the
+    The token names the CRM call, which is how this service knows which record a
+    stream belongs to; Vobiz's own `callId` identifies the *phone call*, not the
     row it was created from.
     """
     if settings.vobiz_ws_url:
@@ -94,10 +98,10 @@ def _websocket_url(request: Request, settings: Settings, call_id: str | None) ->
         scheme = "wss" if parsed.scheme == "https" else "ws"
         base = urlunparse(parsed._replace(scheme=scheme))
 
-    if not call_id:
+    if not token:
         return base
     separator = "&" if "?" in base else "?"
-    return f"{base}{separator}{urlencode({'call_id': call_id})}"
+    return f"{base}{separator}{urlencode({'token': token})}"
 
 
 def _stream_xml(ws_url: str, content_type: str) -> str:
@@ -139,7 +143,21 @@ async def metrics() -> dict[str, int | bool]:
 
 @app.get("/test")
 async def test_client() -> FileResponse:
+    if not settings.allow_unsigned_streams:
+        raise HTTPException(status_code=404)
     return FileResponse(STATIC_DIR / "test_client.html")
+
+
+def _callback_fields(payload: bytes) -> dict[str, str]:
+    """Vobiz posts form-encoded bodies; its docs show JSON. Accept both."""
+    text = payload.decode("utf-8", errors="replace") if payload else ""
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError:
+        body = {key: values[-1] for key, values in parse_qs(text).items()}
+    if not isinstance(body, dict):
+        return {}
+    return {str(key): str(value) for key, value in body.items() if value is not None}
 
 
 @app.api_route("/vobiz/answer", methods=["GET", "POST"])
@@ -151,19 +169,52 @@ async def vobiz_answer(request: Request) -> Response:
     live Sarvam STT/TTS sockets and an LLM client is built for it.
     """
     call_id = (request.query_params.get("call_id") or "").strip() or None
-    try:
-        # The reservation is keyed by call id, so the WebSocket that follows
-        # converts this exact slot into a live call rather than taking a second
-        # one. A call with no id (the browser test client, or a misconfigured
-        # answer URL) cannot be correlated, so its reservation is cleared by the
-        # TTL instead.
-        registry.reserve(call_id)
-    except CapacityError as exc:
-        logger.warning("Refusing call {}: {}", call_id or "unknown", exc)
+    fields = {**request.query_params, **_callback_fields(await request.body())}
+    vobiz_call_id = (fields.get("CallUUID") or "").strip() or None
+
+    signed_for = call_auth.verify(
+        settings.internal_api_token, call_auth.ANSWER, request.query_params.get("token")
+    )
+    if call_id and signed_for == call_id:
+        proof = "signed by the CRM"
+    elif settings.internal_api_token and await asyncio.to_thread(
+        live_calls.is_live, vobiz_call_id
+    ):
+        proof = "live at Vobiz"
+    elif settings.allow_unsigned_streams:
+        proof = "none (ALLOW_UNSIGNED_STREAMS)"
+    else:
+        print(
+            f"[vobiz] answer REFUSED call_id={call_id or 'none'} "
+            f"vobiz_call_id={vobiz_call_id or 'none'}: not signed by the CRM and not a live call",
+            flush=True,
+        )
         return Response(content=_busy_xml(), media_type="application/xml")
 
-    ws_url = _websocket_url(request, settings, call_id)
-    print(f"[vobiz] answer call_id={call_id or 'none'} -> stream {ws_url}", flush=True)
+    token = None
+    slot = call_id
+    if settings.internal_api_token and (call_id or vobiz_call_id):
+        token = call_auth.stream_token(
+            settings.internal_api_token, call_id=call_id, vobiz_call_id=vobiz_call_id
+        )
+        grant = call_auth.read_stream_token(settings.internal_api_token, token)
+        slot = grant.slot if grant else call_id
+    try:
+        # The reservation is keyed by the slot named in the token, so the
+        # WebSocket that follows converts this exact slot into a live call rather
+        # than taking a second one.
+        registry.reserve(slot)
+    except CapacityError as exc:
+        logger.warning("Refusing call {}: {}", slot or "unknown", exc)
+        return Response(content=_busy_xml(), media_type="application/xml")
+
+    ws_url = _websocket_url(request, settings, token)
+    # Never the URL itself: it carries the token.
+    print(
+        f"[vobiz] answer call_id={call_id or 'none'} "
+        f"vobiz_call_id={vobiz_call_id or 'none'} proof={proof}",
+        flush=True,
+    )
     return Response(
         content=_stream_xml(ws_url, settings.vobiz_stream_content_type),
         media_type="application/xml",
@@ -175,17 +226,11 @@ def _hangup_idents(request: Request, payload: bytes) -> list[str]:
     hinted = (request.query_params.get("call_id") or "").strip()
     if hinted:
         idents.append(hinted)
-    text = payload.decode("utf-8", errors="replace") if payload else ""
-    if text:
-        try:
-            body = json.loads(text)
-        except json.JSONDecodeError:
-            body = {}
-        if isinstance(body, dict):
-            for key in ("call_id", "CallUUID", "RequestUUID", "callId", "request_uuid"):
-                value = str(body.get(key) or "").strip()
-                if value:
-                    idents.append(value)
+    body = _callback_fields(payload)
+    for key in ("call_id", "CallUUID", "RequestUUID", "callId", "request_uuid"):
+        value = body.get(key, "").strip()
+        if value:
+            idents.append(value)
     return idents
 
 
@@ -210,9 +255,22 @@ async def vobiz_hangup(request: Request) -> dict[str, str]:
 
 @app.websocket("/vobiz/ws", name="vobiz_ws")
 async def vobiz_ws(websocket: WebSocket) -> None:
-    call_id = (websocket.query_params.get("call_id") or "").strip() or None
-    session = CallSession(call_id=call_id, counts_toward_capacity=bool(call_id))
-    token = call_id or f"probe-{id(websocket)}"
+    grant = call_auth.read_stream_token(
+        settings.internal_api_token, websocket.query_params.get("token")
+    )
+    if grant is None and not settings.allow_unsigned_streams:
+        # Closing before accept answers the handshake with 403: nothing was
+        # built for this socket, so a refused one costs nothing.
+        print("[vobiz] websocket REFUSED: missing, invalid or expired token", flush=True)
+        await websocket.close(code=1008)
+        return
+    if grant is not None and registry.is_live(grant.slot):
+        print(f"[vobiz] websocket REFUSED: {grant.slot} already has a stream", flush=True)
+        await websocket.close(code=1008)
+        return
+    call_id = grant.call_id if grant else None
+    session = CallSession(call_id=call_id, counts_toward_capacity=grant is not None)
+    token = grant.slot if grant else f"probe-{id(websocket)}"
 
     async def disconnect() -> None:
         try:
@@ -222,8 +280,14 @@ async def vobiz_ws(websocket: WebSocket) -> None:
 
     session.disconnect = disconnect
     session.on_provider_id = lambda provider_id: registry.bind_vobiz_id(token, provider_id)
-    await websocket.accept()
+    # Claimed before the first await, so two sockets with one token cannot both
+    # pass the check above.
     registry.activate(token, session)
+    try:
+        await websocket.accept()
+    except Exception:
+        registry.release(token)
+        raise
     print(
         f"[vobiz] websocket connected call_id={call_id or 'none'} "
         f"active={registry.snapshot()['active_calls']} "

@@ -83,6 +83,15 @@ class Settings:
     #: `gpt-4o-mini` does not exist on OpenRouter (there it is `openai/gpt-4o-mini`),
     #: so summaries failed quietly whenever the gateway changed.
     call_summary_model: str
+    # --- who may open a stream (see call_auth.py) -----------------------------
+    #: Used to ask Vobiz whether an inbound call is live. Without them inbound
+    #: calls are refused; outbound calls carry the CRM's signature instead.
+    vobiz_auth_id: str | None = None
+    vobiz_auth_token: str | None = field(default=None, repr=False)
+    vobiz_base_url: str = "https://api.vobiz.ai"
+    #: Local testing only: lets the browser page at /test and any other client
+    #: connect without a token. Never set it on a public server.
+    allow_unsigned_streams: bool = False
     # --- Claude ----------------------------------------------------------------
     # Paste ANTHROPIC_API_KEY (and optionally ANTHROPIC_MODEL) and both the call
     # and its summary run on Claude: LLM_PROVIDER "auto" picks Claude whenever
@@ -166,6 +175,10 @@ def load_settings() -> Settings:
         call_summary_enabled=_bool_env("CALL_SUMMARY_ENABLED", True),
         call_summary_model=os.getenv("CALL_SUMMARY_MODEL")
         or (anthropic_model if provider == "anthropic" else openai_model),
+        vobiz_auth_id=os.getenv("VOBIZ_AUTH_ID") or None,
+        vobiz_auth_token=os.getenv("VOBIZ_AUTH_TOKEN") or None,
+        vobiz_base_url=os.getenv("VOBIZ_BASE_URL") or "https://api.vobiz.ai",
+        allow_unsigned_streams=_bool_env("ALLOW_UNSIGNED_STREAMS", False),
         llm_provider=provider,
         anthropic_api_key=anthropic_key,
         anthropic_model=anthropic_model,
